@@ -1,38 +1,68 @@
-"""Check-Bybit — Phase 1 read-only monitoring API (runs on VPS3, bound to
-localhost:8091; the Mac reaches it through an SSH tunnel + reverse-proxy).
+"""Check-Bybit — P2P monitoring + auto-reprice API (runs on VPS3).
 
-Endpoints are all READ-ONLY: no ad writes in Phase 1.
-  GET /api/health   — liveness + whether the signed key is active
-  GET /api/market   — best bid/ask, robust spread, my ad rank/price, velocity
-  GET /api/orderbook— raw top-of-book ladders (both sides)
-  GET /api/pnl       — FIFO summary + annotated cycles (empty until P2P perm)
-  GET /api/advice    — rule-based, display-only recommendation
+Phase 1 (read-only):
+  GET /api/health        — liveness, key status, repricer state
+  GET /api/market        — best bid/ask, spread, my ad rank/price, velocity
+  GET /api/orderbook     — raw top-of-book ladders (both sides)
+  GET /api/pnl           — FIFO summary + annotated cycles
+  GET /api/advice        — rule-based price recommendation
+  GET /api/price-history — rolling price chart data
 
-The advice input assembly mirrors Check/backend/main.py:_advice_inputs but drops
-the Phase-2-only machinery (manual side override, debt timer persistence, LLM).
+Phase 2 (auto-reprice):
+  POST /api/auto-reprice  — {"enabled": true/false} toggle
 """
+import json
+import os
 import threading
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 
-import advisor
+from ad_repricer import AdRepricer
 from advisor import (
     ROUND_TRIP_FEE_PCT, TREND_AGAINST_IDR_PER_MIN, WIDE_SPREAD_PCT, compute_advice,
 )
 from market_watcher import MarketWatcher
+from order_watcher import OrderWatcher
 from pnl_tracker import PnLTracker
 
 POLL_PNL_SEC = 30.0
+POLL_ORDER_SEC = 10.0
+AUTO_REPRICE_INTERVAL_SEC = 15.0
 STALE_MARKET_SEC = 30.0
+PNL_STALE_SEC = 90.0
 
-app = FastAPI(title="Check-Bybit", version="0.1-phase1")
+_ARMED_STATE_FILE = os.path.join(os.path.dirname(__file__), "armed_state.json")
+
+app = FastAPI(title="Check-Bybit", version="0.2-phase2")
 
 watcher = MarketWatcher()
-pnl = PnLTracker(watcher._client)  # shares the (possibly key-less) client
+pnl = PnLTracker(watcher._client)
+order_watcher = OrderWatcher(watcher._client)
+repricer = AdRepricer(watcher._client, cooldown_sec=90, max_delta_idr=150)
 pnl_cache = {"summary": {}, "cycles": [], "updated_at": 0.0}
 _started_at = time.time()
+
+
+def _save_armed_state():
+    try:
+        with open(_ARMED_STATE_FILE, "w") as f:
+            json.dump({"auto_reprice": repricer.enabled}, f)
+    except Exception as e:
+        print(f"[armed_state] save failed: {e}")
+
+
+def _load_armed_state():
+    try:
+        with open(_ARMED_STATE_FILE) as f:
+            st = json.load(f)
+        repricer.enabled = bool(st.get("auto_reprice", False))
+        print(f"[armed_state] restored: auto_reprice={repricer.enabled}")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f"[armed_state] load failed, using defaults: {e}")
 
 
 def _pnl_loop():
@@ -47,10 +77,83 @@ def _pnl_loop():
         time.sleep(POLL_PNL_SEC)
 
 
+def _order_loop():
+    while True:
+        try:
+            order_watcher.refresh()
+        except Exception as e:
+            print(f"[main] order poll error: {e}")
+        time.sleep(POLL_ORDER_SEC)
+
+
+def _auto_reprice_loop():
+    """Every AUTO_REPRICE_INTERVAL_SEC: check advice, reprice if needed.
+
+    Gates (all must pass):
+    - repricer.enabled
+    - market data fresh
+    - pnl data fresh (need cost basis for breakeven floor)
+    - no pending orders (buyer is currently paying)
+    - my SELL ad exists (rank + ad_id known)
+    - advised price differs from current by >= 1 IDR
+    - advised state is actionable (not 'hold' / 'floor')
+    """
+    # States where auto-reprice fires (mirrors Binance Check logic)
+    FIRE_STATES = {"rank", "aggressive", "rank_aggressive", "reprice"}
+
+    while True:
+        time.sleep(AUTO_REPRICE_INTERVAL_SEC)
+        if not repricer.enabled:
+            continue
+        try:
+            market_age = time.time() - watcher.latest.timestamp
+            pnl_age = time.time() - pnl_cache.get("updated_at", 0)
+            if market_age > STALE_MARKET_SEC:
+                print(f"[auto_reprice] skip: market stale {market_age:.0f}s")
+                continue
+            if pnl_age > PNL_STALE_SEC:
+                print(f"[auto_reprice] skip: pnl stale {pnl_age:.0f}s")
+                continue
+            if order_watcher.has_pending():
+                print("[auto_reprice] skip: pending order active")
+                continue
+
+            inputs = _advice_inputs()
+            my_ad = inputs.get("my_ad")
+            if not my_ad or not my_ad.get("ad_id"):
+                continue  # no active SELL ad yet
+
+            result = compute_advice(lang="ru", **inputs)
+            rec_price = result.get("recommended_price")
+            state = result.get("state", "")
+
+            if state not in FIRE_STATES or rec_price is None:
+                continue
+
+            current_price = my_ad["price"]
+
+            # Breakeven floor: never sell below cost + fee
+            summary = pnl_cache.get("summary") or {}
+            max_cost = summary.get("open_tracked_max_cost_idr")
+            if max_cost is not None:
+                floor = max_cost * (1 + ROUND_TRIP_FEE_PCT / 100)
+                if rec_price < floor:
+                    print(f"[auto_reprice] BLOCKED: {rec_price:.0f} < floor {floor:.0f}")
+                    continue
+
+            ok, msg = repricer.reprice(my_ad["ad_id"], current_price, rec_price)
+            print(f"[auto_reprice] state={state} ok={ok}: {msg}")
+        except Exception as e:
+            print(f"[auto_reprice] loop error: {e}")
+
+
 @app.on_event("startup")
 def _startup():
+    _load_armed_state()
     watcher.start()
     threading.Thread(target=_pnl_loop, daemon=True).start()
+    threading.Thread(target=_order_loop, daemon=True).start()
+    threading.Thread(target=_auto_reprice_loop, daemon=True).start()
 
 
 def _market_stale() -> bool:
@@ -66,7 +169,18 @@ def health():
         "market_stale": _market_stale(),
         "last_market_ts": watcher.latest.timestamp,
         "pnl_updated_at": pnl_cache["updated_at"],
+        "auto_reprice": repricer.enabled,
+        "pending_orders": order_watcher.has_pending(),
+        "last_reprice": repricer.last_result,
     }
+
+
+@app.post("/api/auto-reprice")
+async def set_auto_reprice(request: Request):
+    body = await request.json()
+    repricer.enabled = bool(body.get("enabled", False))
+    _save_armed_state()
+    return {"auto_reprice": repricer.enabled}
 
 
 @app.get("/api/market")
