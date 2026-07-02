@@ -169,17 +169,19 @@ class MarketWatcher:
             rc = resp.get("ret_code") if "ret_code" in resp else resp.get("retCode")
             if rc == 0:
                 items = (resp.get("result") or {}).get("items") or []
-                # status 20 = active; side is int in the signed response
+                # Bybit ad status: 10=ONLINE (active), 20=OFFLINE (paused)
+                # Filter by showStatus for clarity; side is int in signed response.
                 my_item = next(
                     (it for it in items
-                     if str(it.get("side")) == side and it.get("status") in (20, "20")),
+                     if str(it.get("side")) == side
+                     and it.get("showStatus") == "ONLINE"),
                     None,
                 )
                 if my_item is not None:
                     row = _map_ad(my_item)
                     row["ad_id"] = my_item.get("id")
-                    # Compute rank: count public top-of-book with a strictly better price
-                    public = self._client.online_ads(side, size=20)
+                    # Compute rank: scan enough pages to find our actual position
+                    public = self._client.online_ads_pages(side, pages=4, size=20)
                     price = row["price"]
                     if side == SIDE_BUY:   # BUY ads DESC: better = higher
                         rank = sum(1 for a in public if float(a.get("price", 0)) > price) + 1
