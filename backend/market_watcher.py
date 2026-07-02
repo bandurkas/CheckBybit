@@ -156,10 +156,42 @@ class MarketWatcher:
         return abs(trend) if trend is not None else None
 
     def _find_my_ad_on_side(self, side: str):
-        """Scan the public ladder for MY_USER_ID; rank = 1-based position within
-        that side's price-sorted ladder. Bybit's feed is already sorted per side
-        (side=0 DESC, side=1 ASC), so enumeration order == rank order."""
-        items = self._client.online_ads_pages(side, pages=4, size=50)
+        """Find our ad on the given side.
+
+        Signed path (preferred when key has P2P perm): call item/personal/list
+        to get the ad with its `id` (needed for Phase 2 reprice), then count
+        rank against the public ladder (20 entries ≈ top of book is enough).
+
+        Fallback (no key): scan the public ladder for MY_USER_ID.
+        """
+        if self._client.api_key:
+            resp = self._client.my_ads()
+            rc = resp.get("ret_code") if "ret_code" in resp else resp.get("retCode")
+            if rc == 0:
+                items = (resp.get("result") or {}).get("items") or []
+                # status 20 = active; side is int in the signed response
+                my_item = next(
+                    (it for it in items
+                     if str(it.get("side")) == side and it.get("status") in (20, "20")),
+                    None,
+                )
+                if my_item is not None:
+                    row = _map_ad(my_item)
+                    row["ad_id"] = my_item.get("id")
+                    # Compute rank: count public top-of-book with a strictly better price
+                    public = self._client.online_ads(side, size=20)
+                    price = row["price"]
+                    if side == SIDE_BUY:   # BUY ads DESC: better = higher
+                        rank = sum(1 for a in public if float(a.get("price", 0)) > price) + 1
+                    else:                   # SELL ads ASC: better = lower
+                        rank = sum(1 for a in public if float(a.get("price", 0)) < price) + 1
+                    row["rank"] = rank
+                    row["total"] = len(public)
+                    return row
+                return None  # no active ad on this side
+
+        # Fallback: public ladder scan (slower; no ad_id)
+        items = self._client.online_ads_pages(side, pages=4, size=20)
         for i, item in enumerate(items):
             if str(item.get("userId", "")) == MY_USER_ID:
                 row = _map_ad(item)
